@@ -71,7 +71,7 @@ def mock_imap():
     m.logout = AsyncMock()
     # No MOVE capability → forces COPY+DELETE path
     m.protocol = MagicMock()
-    m.protocol.capabilities = []
+    m.protocol.capabilities = ["UIDPLUS"]
     return m
 
 
@@ -460,14 +460,38 @@ async def test_already_trashed_messages_are_not_deleted(handler):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("capabilities", [[], [b"UIDPLUS"], [b"MOVE"]])
+@pytest.mark.parametrize("capabilities", [["MOVE"], [b"MOVE"], ["UIDPLUS"], [b"UIDPLUS"], []])
 async def test_move_never_expunge_unrelated_messages(handler, mock_imap, capabilities):
     mock_imap.protocol.capabilities = capabilities
     with patch.object(handler.incoming_client, "_imap_connect", return_value=mock_imap):
-        assert await handler.move_to_trash(["1", "2"]) == (["1", "2"], [])
+        expected = (["1", "2"], []) if capabilities else ([], ["1", "2"])
+        assert await handler.move_to_trash(["1", "2"]) == expected
     mock_imap.expunge.assert_not_called()
-    expunges = [call.args for call in mock_imap.uid.call_args_list if call.args[0] == "expunge"]
-    assert expunges == ([("expunge", "1,2")] if capabilities == [b"UIDPLUS"] else [])
+    commands = [call.args[0] for call in mock_imap.uid.call_args_list]
+    if capabilities and capabilities[0] in ("MOVE", b"MOVE"):
+        assert commands == ["move", "move"]
+    elif capabilities:
+        assert commands == ["copy", "store", "expunge", "copy", "store", "expunge"]
+        assert [call.args for call in mock_imap.uid.call_args_list if call.args[0] == "expunge"] == [
+            ("expunge", "1"), ("expunge", "2")]
+    else:
+        assert commands == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["NO", "exception"])
+async def test_failed_targeted_expunge_is_not_reported_as_moved(handler, mock_imap, failure):
+    async def command(name, *args):
+        if name == "expunge":
+            if failure == "exception":
+                raise OSError("synthetic failure")
+            return "NO", []
+        return "OK", []
+
+    mock_imap.uid.side_effect = command
+    with patch.object(handler.incoming_client, "_imap_connect", return_value=mock_imap):
+        assert await handler.move_to_trash(["1"]) == ([], ["1"])
+    mock_imap.expunge.assert_not_called()
 
 
 @pytest.mark.asyncio

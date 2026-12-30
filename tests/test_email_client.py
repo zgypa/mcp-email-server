@@ -78,6 +78,8 @@ class TestEmailClient:
             text_part = MagicMock()
             text_part.get_content_type.return_value = "text/plain"
             text_part.get.return_value = ""  # Not an attachment
+            text_part.get_filename.return_value = None
+            text_part.get_content_disposition.return_value = None
             text_part.get_payload.return_value = b"This is the email body"
             text_part.get_content_charset.return_value = "utf-8"
 

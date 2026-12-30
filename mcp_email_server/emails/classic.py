@@ -186,11 +186,10 @@ class EmailClient:
         if email_message.is_multipart():
             for part in email_message.walk():
                 content_type = part.get_content_type()
-                content_disposition = str(part.get("Content-Disposition", ""))
+                filename = part.get_filename()
 
-                # Handle attachments
-                if "attachment" in content_disposition:
-                    filename = part.get_filename()
+                # List named files regardless of inline or attachment disposition.
+                if filename or part.get_content_disposition() == "attachment":
                     if filename:
                         attachments.append(filename)
                 # Handle text parts - prefer text/plain
@@ -812,7 +811,11 @@ class EmailClient:
         save_path: str,
         mailbox: str = "INBOX",
     ) -> dict[str, Any]:
-        """Download a specific attachment from an email and save it to disk.
+        """Download a named attachment from an email and save it to disk.
+
+        Attached messages (message/rfc822) are serialized from parsed content.
+        Their downloaded bytes are not guaranteed to match the original message
+        bytes and must not be used as an unmodified evidentiary export.
 
         Args:
             email_id: The UID of the email containing the attachment.
@@ -853,13 +856,15 @@ class EmailClient:
 
             if email_message.is_multipart():
                 for part in email_message.walk():
-                    content_disposition = str(part.get("Content-Disposition", ""))
-                    if "attachment" in content_disposition:
-                        filename = part.get_filename()
-                        if filename == attachment_name:
-                            attachment_data = part.get_payload(decode=True)
-                            mime_type = part.get_content_type()
-                            break
+                    filename = part.get_filename()
+                    if filename and filename == attachment_name:
+                        attachment_data = part.get_payload(decode=True)
+                        mime_type = part.get_content_type()
+                        if mime_type == "message/rfc822" and part.is_multipart():
+                            # Serialize the enclosed message, not its attachment wrapper.
+                            # This reconstruction does not preserve the original wire bytes.
+                            attachment_data = b"".join(message.as_bytes() for message in part.get_payload())
+                        break
 
             if attachment_data is None:
                 msg = f"Attachment '{attachment_name}' not found in email {email_id}"
@@ -1278,8 +1283,14 @@ class EmailClient:
             await _send_imap_id(imap)
             await imap.select(_quote_mailbox(source_mailbox))
 
-            # Check if MOVE is supported (RFC 6851) via protocol capabilities
-            has_move = hasattr(imap.protocol, "capabilities") and b"MOVE" in imap.protocol.capabilities
+            capabilities = {
+                (value.decode("ascii") if isinstance(value, bytes) else value).upper()
+                for value in getattr(imap.protocol, "capabilities", ())
+            }
+            has_move = "MOVE" in capabilities
+            if not has_move and "UIDPLUS" not in capabilities:
+                # Refuse before copying: source removal cannot be completed safely.
+                return [], list(email_ids)
 
             for email_id in email_ids:
                 try:
@@ -1297,7 +1308,11 @@ class EmailClient:
                         if copy_result[0] == "OK":
                             store_result = await imap.uid("store", email_id, "+FLAGS", r"(\Deleted)")
                             if store_result[0] == "OK":
-                                moved_ids.append(email_id)
+                                expunge_result = await imap.uid("expunge", email_id)
+                                if expunge_result[0] == "OK":
+                                    moved_ids.append(email_id)
+                                else:
+                                    failed_ids.append(email_id)
                             else:
                                 failed_ids.append(email_id)
                         else:
@@ -1307,10 +1322,6 @@ class EmailClient:
                     logger.error(f"Failed to move email {email_id}: {e}")
                     failed_ids.append(email_id)
 
-            # Never use mailbox-wide EXPUNGE: it could destroy unrelated messages.
-            # Without UIDPLUS, retain the copied originals with their Deleted flag.
-            if moved_ids and not has_move and b"UIDPLUS" in imap.protocol.capabilities:
-                await imap.uid("expunge", ",".join(moved_ids))
         finally:
             try:
                 await imap.logout()
